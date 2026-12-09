@@ -1,0 +1,118 @@
+# Copyright (C) 2026 gestalt contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Builds the node image from its pinned inputs and pushes it, runs the pushed digest as the
+# compose will, and only then signs its provenance: a digest without that signature never passed
+# the run.
+name: image
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: image
+  cancel-in-progress: false
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # GHCR takes lowercase names only, and the layers take the snapshot's moment as their time.
+      - name: Name the image and date its layers
+        id: names
+        run: |
+          snapshot=$(sed -n 's/^ARG SNAPSHOT=//p' Dockerfile)
+          case "$snapshot" in
+            [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z) ;;
+            *) echo "the Dockerfile names no snapshot" >&2; exit 1 ;;
+          esac
+          stamp="${snapshot:0:4}-${snapshot:4:2}-${snapshot:6:2}T${snapshot:9:2}:${snapshot:11:2}:${snapshot:13:2}Z"
+          echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/gestalt-node" >> "$GITHUB_OUTPUT"
+          echo "epoch=$(date -u -d "$stamp" +%s)" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        env:
+          SOURCE_DATE_EPOCH: ${{ steps.names.outputs.epoch }}
+        with:
+          context: .
+          platforms: linux/amd64
+          provenance: mode=max
+          sbom: true
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=AGPL-3.0-only
+          outputs: type=image,name=${{ steps.names.outputs.image }}:${{ github.sha }},push=true,rewrite-timestamp=true
+
+      # The node runs the way its compose will run it: no writable root, no capability, no new
+      # privileges, and every writable place on tmpfs.
+      - name: Run the pushed digest as the compose will
+        env:
+          IMAGE: ${{ steps.names.outputs.image }}@${{ steps.build.outputs.digest }}
+        run: |
+          set -eu
+          trap 'docker logs node 2>&1 || true; docker rm -f node >/dev/null 2>&1 || true' EXIT
+          ssh-keygen -q -t ed25519 -N '' -f "$RUNNER_TEMP/client"
+          docker run -d --name node --read-only --user 10001:10001 --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --tmpfs /run/ssh:uid=10001,gid=10001,mode=0700 \
+            --tmpfs /home/builder:uid=10001,gid=10001,mode=0700 \
+            --tmpfs /work:uid=10001,gid=10001,mode=0700 \
+            --tmpfs /tmp \
+            -e AUTHORIZED_KEY="$(cat "$RUNNER_TEMP/client.pub")" \
+            -p 127.0.0.1:2222:2222 "$IMAGE"
+          for _ in $(seq 1 30); do
+            nc -z 127.0.0.1 2222 && break
+            sleep 1
+          done
+          ssh -i "$RUNNER_TEMP/client" -p 2222 -o BatchMode=yes \
+            -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$RUNNER_TEMP/known_hosts" \
+            builder@127.0.0.1 sh -s <<'EOF'
+          set -eu
+          test "$(id -u)" = 10001
+          touch /work/written
+          if touch /etc/written 2>/dev/null; then
+            echo "the root filesystem is writable" >&2
+            exit 1
+          fi
+          if ls /etc/ssh/ssh_host_* >/dev/null 2>&1; then
+            echo "the image holds host keys" >&2
+            exit 1
+          fi
+          setuid=$(find / -xdev -perm /6000 -type f 2>/dev/null || true)
+          if [ -n "$setuid" ]; then
+            echo "setuid or setgid files remain: $setuid" >&2
+            exit 1
+          fi
+          landlock-abi || echo "this runner's kernel gives no Landlock ABI 4; the CVM's is checked there"
+          EOF
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.names.outputs.image }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true

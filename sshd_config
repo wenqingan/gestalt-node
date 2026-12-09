@@ -1,0 +1,33 @@
+# Copyright (C) 2026 gestalt contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# sshd runs as builder, the one user it can log in, on an unprivileged port, and writes only to
+# tmpfs. Only AEAD ciphers are offered, so no MAC is ever negotiated.
+Port 2222
+HostKey /run/ssh/host_ed25519
+AuthorizedKeysFile /run/ssh/authorized_keys
+PidFile none
+UsePAM no
+
+AllowUsers builder
+PermitRootLogin no
+AuthenticationMethods publickey
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAcceptedAlgorithms ssh-ed25519,sk-ssh-ed25519@openssh.com
+HostKeyAlgorithms ssh-ed25519
+KexAlgorithms sntrup761x25519-sha512@openssh.com,curve25519-sha256
+Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com
+
+DisableForwarding yes
+PermitTunnel no
+PermitUserEnvironment no
+PermitUserRC no
+
+MaxAuthTries 2
+LoginGraceTime 20
+ClientAliveInterval 30
+PrintMotd no
+PrintLastLog no
+LogLevel VERBOSE
