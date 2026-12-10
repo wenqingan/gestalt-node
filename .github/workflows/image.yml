@@ -9,10 +9,12 @@ name: image
 on:
   push:
     branches: [main]
-    # A change to the base alone builds nothing here until its new digest is pinned in Dockerfile.
+    # A change to the base alone builds nothing here until its new digest is pinned in Dockerfile,
+    # and measure.yml computes measurements without touching the image.
     paths-ignore:
       - base/**
       - .github/workflows/base.yml
+      - .github/workflows/measure.yml
   workflow_dispatch:
 
 permissions: {}

@@ -1,0 +1,85 @@
+# Copyright (C) 2026 gestalt contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Computes the MRTD and RTMR0 to RTMR2 a dstack 0.6.7 CVM must show for one VM configuration,
+# from dstack's published OS image and its own dstack-mr, so the node's first pins come from
+# public inputs rather than from the node's first answer. It runs by hand, for the vm_config a
+# quote of the node carries, and never sees the quote itself.
+name: measure
+
+on:
+  workflow_dispatch:
+    inputs:
+      vm_config:
+        description: The vm_config JSON a quote of the node carries
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    # Named outright, bash runs each step with -eo pipefail, so no stage of a pipeline fails unseen.
+    defaults:
+      run:
+        shell: bash
+    # The values dstack's release mkosi-os-v0.6.7 publishes.
+    env:
+      OS_IMAGE_HASH: e6cd2f2dad00b90830f6e4b647d98056e580590adbf70b3449830c6e69de7ca5
+      IMAGE_URL: https://github.com/Dstack-TEE/dstack/releases/download/mkosi-os-v0.6.7/dstack-0.6.7.tar.gz
+      IMAGE_SHA256: f76487a9fada25d72c79fdc038001fb17a2e514eda8b14db14bf43938eeb7a65
+    steps:
+      - name: Read the VM configuration
+        env:
+          VM_CONFIG: ${{ inputs.vm_config }}
+        run: |
+          if ! jq -e --arg hash "$OS_IMAGE_HASH" 'type == "object" and .os_image_hash == $hash' \
+              <<< "$VM_CONFIG" > /dev/null; then
+            echo "vm_config must be a JSON object that names os_image_hash $OS_IMAGE_HASH" >&2
+            exit 1
+          fi
+          printf '%s' "$VM_CONFIG" > "$RUNNER_TEMP/vm_config.json"
+
+      - name: Fetch the published OS image and check its digest
+        run: |
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/image.tar.gz" "$IMAGE_URL"
+          sha256sum -c <<< "$IMAGE_SHA256  $RUNNER_TEMP/image.tar.gz"
+          tar -xzf "$RUNNER_TEMP/image.tar.gz" -C "$RUNNER_TEMP"
+          rm "$RUNNER_TEMP/image.tar.gz"
+          ls -l "$RUNNER_TEMP/dstack-0.6.7"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Dstack-TEE/dstack
+          # The revision mkosi-os-v0.6.7 was built from.
+          ref: cff41d01d247e0815e1bb81d591cd942e1150d78
+          path: dstack
+          persist-credentials: false
+
+      # dstack pins Rust 1.92. Naming it outright skips the components and targets its toolchain
+      # file adds, which dstack-mr does not need.
+      - name: Build dstack-mr
+        env:
+          RUSTUP_TOOLCHAIN: "1.92"
+        working-directory: dstack/dstack
+        run: |
+          rustup toolchain install 1.92 --profile minimal
+          cargo build --locked --release -p dstack-mr-cli
+
+      - name: Compute the measurements
+        working-directory: dstack/dstack
+        run: |
+          target/release/dstack-mr diagnose --vm-config "$RUNNER_TEMP/vm_config.json" \
+            --image-dir "$RUNNER_TEMP/dstack-0.6.7" --json > "$RUNNER_TEMP/measurements.json"
+          cat "$RUNNER_TEMP/measurements.json"
+          {
+            echo "The measurements this vm_config must show on dstack 0.6.7:"
+            echo
+            echo '```json'
+            cat "$RUNNER_TEMP/measurements.json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
