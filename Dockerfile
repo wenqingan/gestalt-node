@@ -5,7 +5,7 @@
 # The node starts from the base image's digest, which base.yml builds, attests, and prints. Pin it
 # here as ghcr.io/<owner>/gestalt-node-base@sha256:<digest> once gh attestation verify has passed
 # for it: image.yml builds on nothing else.
-ARG BASE=
+ARG BASE=ghcr.io/wenqingan/gestalt-node-base@sha256:945ab1ac89048d2d0b7d05cdbd035e0b9a8b27bd13701b79d40ec36c60ae5043
 FROM ${BASE}
 
 # The one user, and no setuid or setgid file left to lead back to root.
