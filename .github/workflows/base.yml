@@ -1,0 +1,113 @@
+# Copyright (C) 2026 gestalt contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Builds the base image from Ubuntu's snapshot. It runs by hand, since the snapshot service fails
+# now and then: it checks the pushed digest, signs its provenance, and prints the digest for the
+# node's Dockerfile to pin.
+name: base
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: base
+  cancel-in-progress: false
+
+jobs:
+  base:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    # Named outright, bash runs each step with -eo pipefail, so no stage of a pipeline fails unseen.
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # GHCR takes lowercase names only, and the layers take the snapshot's moment as their time.
+      - name: Name the image and date its layers
+        id: names
+        run: |
+          snapshot=$(sed -n 's/^ARG SNAPSHOT=//p' base/Dockerfile)
+          case "$snapshot" in
+            [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z) ;;
+            *) echo "base/Dockerfile names no snapshot" >&2; exit 1 ;;
+          esac
+          stamp="${snapshot:0:4}-${snapshot:4:2}-${snapshot:6:2}T${snapshot:9:2}:${snapshot:11:2}:${snapshot:13:2}Z"
+          echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/gestalt-node-base" >> "$GITHUB_OUTPUT"
+          echo "epoch=$(date -u -d "$stamp" +%s)" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        env:
+          SOURCE_DATE_EPOCH: ${{ steps.names.outputs.epoch }}
+        with:
+          context: base
+          platforms: linux/amd64
+          provenance: mode=max
+          sbom: true
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=AGPL-3.0-only
+          outputs: type=image,name=${{ steps.names.outputs.image }}:${{ github.sha }},push=true,rewrite-timestamp=true
+
+      # The base must hold the node's tools, and neither a host key nor a package list.
+      - name: Check the pushed digest
+        env:
+          IMAGE: ${{ steps.names.outputs.image }}@${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker run --rm -i --entrypoint /bin/sh "$IMAGE" -s <<'EOF'
+          set -eu
+          if ls /etc/ssh/ssh_host_* >/dev/null 2>&1; then
+            echo "the base holds host keys" >&2
+            exit 1
+          fi
+          for tool in cc c++ clang clangd cmake make perl git curl; do
+            version=$("$tool" --version)
+            printf '%s: %s\n' "$tool" "$(printf '%s\n' "$version" | sed -n '/./{p;q;}')"
+          done
+          test -x /usr/sbin/sshd
+          printf 'sshd: %s\n' "$(ssh -V 2>&1)"
+          left=$(find /var/lib/apt/lists -mindepth 1 ! -name partial ! -name lock)
+          if [ -n "$left" ]; then
+            echo "package lists remain: $left" >&2
+            exit 1
+          fi
+          EOF
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.names.outputs.image }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      - name: Print the digest to pin
+        env:
+          BASE: ${{ steps.names.outputs.image }}@${{ steps.build.outputs.digest }}
+        run: |
+          {
+            echo "Pin this base in the node's Dockerfile once gh attestation verify passes for it:"
+            echo
+            echo "    ARG BASE=$BASE"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "ARG BASE=$BASE"

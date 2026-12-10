@@ -1,14 +1,18 @@
 # Copyright (C) 2026 gestalt contributors
 # SPDX-License-Identifier: AGPL-3.0-only
 
-# Builds the node image from its pinned inputs and pushes it, runs the pushed digest as the
-# compose will, and only then signs its provenance: a digest without that signature never passed
-# the run.
+# Builds the node image on the base image's pinned and attested digest and pushes it, runs the
+# pushed digest as the compose will, and only then signs its provenance: a digest without that
+# signature never passed the run.
 name: image
 
 on:
   push:
     branches: [main]
+    # A change to the base alone builds nothing here until its new digest is pinned in Dockerfile.
+    paths-ignore:
+      - base/**
+      - .github/workflows/base.yml
   workflow_dispatch:
 
 permissions: {}
@@ -35,18 +39,14 @@ jobs:
         with:
           persist-credentials: false
 
-      # GHCR takes lowercase names only, and the layers take the snapshot's moment as their time.
+      # GHCR takes lowercase names only. The base's layers keep their snapshot's moment, and the
+      # node's own layers take the commit's time as theirs.
       - name: Name the image and date its layers
         id: names
         run: |
-          snapshot=$(sed -n 's/^ARG SNAPSHOT=//p' Dockerfile)
-          case "$snapshot" in
-            [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z) ;;
-            *) echo "the Dockerfile names no snapshot" >&2; exit 1 ;;
-          esac
-          stamp="${snapshot:0:4}-${snapshot:4:2}-${snapshot:6:2}T${snapshot:9:2}:${snapshot:11:2}:${snapshot:13:2}Z"
+          epoch=$(git log -1 --format=%ct)
           echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/gestalt-node" >> "$GITHUB_OUTPUT"
-          echo "epoch=$(date -u -d "$stamp" +%s)" >> "$GITHUB_OUTPUT"
+          echo "epoch=$epoch" >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -55,6 +55,27 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The node builds only on a base pinned by digest, which this repository's base.yml built on
+      # main and signed.
+      - name: Check the pinned base
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          base=$(sed -n 's/^ARG BASE=//p' Dockerfile)
+          pinned="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/gestalt-node-base@sha256:"
+          case "$base" in
+            "$pinned"*) digest=${base#"$pinned"} ;;
+            *) digest= ;;
+          esac
+          if [ "${#digest}" -ne 64 ] || [ -n "${digest//[0-9a-f]/}" ]; then
+            echo "pin the base image's digest in Dockerfile:" \
+              "run base.yml and verify its attestation first" >&2
+            exit 1
+          fi
+          gh attestation verify "oci://$base" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/base.yml" \
+            --source-ref refs/heads/main
 
       - name: Build and push
         id: build
