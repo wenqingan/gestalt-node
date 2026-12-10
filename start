@@ -22,5 +22,15 @@ esac
 rm -f /run/ssh/host_ed25519 /run/ssh/host_ed25519.pub
 ssh-keygen -q -t ed25519 -N '' -C '' -f /run/ssh/host_ed25519
 printf '%s\n' "$AUTHORIZED_KEY" > /run/ssh/authorized_keys
+# ssh-keygen reads the key material itself, so a line of the right type that holds no key stops
+# here rather than leave a node no one can log in to.
+listed=$(ssh-keygen -l -f /run/ssh/authorized_keys 2>/dev/null) || listed=
+case "$listed" in
+  *" (ED25519)" | *" (ED25519-SK)") ;;
+  *)
+    echo "AUTHORIZED_KEY must hold one valid ed25519 public key" >&2
+    exit 1
+    ;;
+esac
 /usr/sbin/sshd -t -f /etc/ssh/gestalt_sshd_config
 exec /usr/sbin/sshd -D -e -f /etc/ssh/gestalt_sshd_config

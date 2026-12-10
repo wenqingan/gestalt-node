@@ -26,6 +26,10 @@ jobs:
       packages: write
       id-token: write
       attestations: write
+    # Named outright, bash runs each step with -eo pipefail, so no stage of a pipeline fails unseen.
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -69,12 +73,13 @@ jobs:
           outputs: type=image,name=${{ steps.names.outputs.image }}:${{ github.sha }},push=true,rewrite-timestamp=true
 
       # The node runs the way its compose will run it: no writable root, no capability, no new
-      # privileges, and every writable place on tmpfs.
+      # privileges, and every writable place on tmpfs, as the mounts themselves say. The quote's
+      # report data must be the SHA-256 of the host key this session saw, then the nonce.
       - name: Run the pushed digest as the compose will
         env:
           IMAGE: ${{ steps.names.outputs.image }}@${{ steps.build.outputs.digest }}
         run: |
-          set -eu
+          set -euo pipefail
           trap 'docker logs node 2>&1 || true; docker rm -f node >/dev/null 2>&1 || true' EXIT
           ssh-keygen -q -t ed25519 -N '' -f "$RUNNER_TEMP/client"
           docker run -d --name node --read-only --user 10001:10001 --cap-drop ALL \
@@ -89,16 +94,30 @@ jobs:
             nc -z 127.0.0.1 2222 && break
             sleep 1
           done
+          nonce=$(openssl rand -hex 32)
           ssh -i "$RUNNER_TEMP/client" -p 2222 -o BatchMode=yes \
             -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$RUNNER_TEMP/known_hosts" \
-            builder@127.0.0.1 sh -s <<'EOF'
+            builder@127.0.0.1 sh -s -- "$nonce" > "$RUNNER_TEMP/session" <<'EOF'
           set -eu
           test "$(id -u)" = 10001
+          root=$(awk '$5 == "/" { print $6; exit }' /proc/self/mountinfo)
+          case ",$root," in
+            *,ro,*) ;;
+            *)
+              echo "the root filesystem is mounted ${root:-nowhere}, not read-only" >&2
+              exit 1
+              ;;
+          esac
+          for dir in /run/ssh /home/builder /work /tmp; do
+            type=$(awk -v dir="$dir" '$5 == dir {
+              for (i = 7; i <= NF; i++) if ($i == "-") { print $(i + 1); exit }
+            }' /proc/self/mountinfo)
+            if [ "$type" != tmpfs ]; then
+              echo "$dir is ${type:-not a mount}, not tmpfs" >&2
+              exit 1
+            fi
+          done
           touch /work/written
-          if touch /etc/written 2>/dev/null; then
-            echo "the root filesystem is writable" >&2
-            exit 1
-          fi
           if ls /etc/ssh/ssh_host_* >/dev/null 2>&1; then
             echo "the image holds host keys" >&2
             exit 1
@@ -109,7 +128,53 @@ jobs:
             exit 1
           fi
           landlock-abi || echo "this runner's kernel gives no Landlock ABI 4; the CVM's is checked there"
+          # No dstack socket here, so curl fails once the report data is printed.
+          gestalt-node-quote "$1" 2>&1 >/dev/null || true
           EOF
+          session=$(cat "$RUNNER_TEMP/session")
+          printf '%s\n' "$session"
+          host_key=$(awk '{ print $3; exit }' "$RUNNER_TEMP/known_hosts" | base64 -d | sha256sum | cut -c1-64)
+          if ! grep -qx "report_data=${host_key}${nonce}" <<< "$session"; then
+            echo "the quote does not bind the host key this session saw, then the nonce" >&2
+            exit 1
+          fi
+
+      # A quote with no host key behind it, and a node for a key that does not parse, both stop.
+      - name: Refuse what the node must refuse
+        env:
+          IMAGE: ${{ steps.names.outputs.image }}@${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          trap 'docker rm -f refused >/dev/null 2>&1 || true' EXIT
+          if unkeyed=$(docker run --rm --read-only --user 10001:10001 --cap-drop ALL \
+            --security-opt no-new-privileges --tmpfs /tmp \
+            --entrypoint /usr/local/bin/gestalt-node-quote "$IMAGE" "$(openssl rand -hex 32)" 2>&1); then
+            echo "a quote was asked for with no host key" >&2
+            exit 1
+          fi
+          printf '%s\n' "$unkeyed"
+          if ! grep -q "the host key cannot be read" <<< "$unkeyed"; then
+            echo "the quote stopped for another reason" >&2
+            exit 1
+          fi
+          if grep -q "report_data=" <<< "$unkeyed"; then
+            echo "report data was made with no host key" >&2
+            exit 1
+          fi
+          docker run -d --name refused --read-only --user 10001:10001 --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --tmpfs /run/ssh:uid=10001,gid=10001,mode=0700 --tmpfs /tmp \
+            -e AUTHORIZED_KEY='ssh-ed25519 not-base64' "$IMAGE" > /dev/null
+          if ! code=$(timeout 60 docker wait refused); then
+            echo "the node kept running for a key that does not parse" >&2
+            exit 1
+          fi
+          logs=$(docker logs refused 2>&1)
+          printf 'exit %s: %s\n' "$code" "$logs"
+          if [ "$code" = 0 ] || ! grep -q "must hold one valid ed25519 public key" <<< "$logs"; then
+            echo "the node did not refuse a key that does not parse" >&2
+            exit 1
+          fi
 
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:

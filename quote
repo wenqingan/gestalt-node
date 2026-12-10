@@ -3,16 +3,39 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 # Prints dstack's quote for this node, whose REPORTDATA is the SHA-256 of the SSH host key blob,
-# the key the session presents, followed by the laptop's 32-byte nonce.
+# the key the session presents, followed by the laptop's 32-byte nonce, and the report data on
+# stderr. sh has no pipefail, so each stage is checked on its own, and the first that fails stops
+# the script before any request.
 set -eu
+fail() {
+  echo "gestalt-node-quote: $*" >&2
+  exit 1
+}
 nonce="${1:-}"
 case "$nonce" in
   *[!0-9a-f]*) nonce= ;;
 esac
-if [ "${#nonce}" -ne 64 ]; then
-  echo "usage: gestalt-node-quote <the nonce as 64 lowercase hex digits>" >&2
-  exit 1
-fi
-key=$(cut -d' ' -f2 /run/ssh/host_ed25519.pub | base64 -d | sha256sum | cut -c1-64)
+[ "${#nonce}" -eq 64 ] || fail "give the nonce as 64 lowercase hex digits"
+line=$(cat /run/ssh/host_ed25519.pub 2>/dev/null) || fail "the host key cannot be read"
+set -f
+set -- $line
+set +f
+[ "$#" -ge 2 ] && [ "$1" = ssh-ed25519 ] || fail "the host key is not one ed25519 key"
+blob=$(mktemp) || fail "the host key's bytes have nowhere to go"
+trap 'rm -f "$blob"' EXIT
+# base64 -d is the pipeline's last stage, so its status is the pipeline's.
+printf '%s' "$2" | base64 -d > "$blob" 2>/dev/null || fail "the host key does not decode"
+size=$(wc -c < "$blob") || fail "the host key's bytes cannot be counted"
+size=$((size + 0))
+[ "$size" -eq 51 ] || fail "the host key is $size bytes, not the 51 of an ed25519 key"
+sum=$(sha256sum "$blob") || fail "the host key does not hash"
+rm -f "$blob"
+trap - EXIT
+key=${sum%% *}
+case "$key" in
+  *[!0-9a-f]*) key= ;;
+esac
+[ "${#key}" -eq 64 ] || fail "the host key does not hash"
+echo "report_data=${key}${nonce}" >&2
 exec curl -sS --fail --unix-socket /var/run/dstack.sock \
   "http://dstack/GetQuote?report_data=${key}${nonce}"
