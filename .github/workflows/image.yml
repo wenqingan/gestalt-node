@@ -79,6 +79,38 @@ jobs:
             --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/base.yml" \
             --source-ref refs/heads/main
 
+      # On the CVM, dstack sources pre-launch.sh before docker compose up, and the compose runs the
+      # node under the profile it writes. Here it is sourced the same way, and what it writes must
+      # be Docker 26.1.5's default profile, the one dstack 0.6.7's Docker loads, with the three
+      # rules a command's own /tmp needs appended and nothing else changed.
+      - name: Write the seccomp profile as the CVM will
+        env:
+          DEFAULT_URL: https://raw.githubusercontent.com/moby/moby/v26.1.5/profiles/seccomp/default.json
+          DEFAULT_SHA256: 9c1025c88ccaa517b648da571961838744ea2137f176bfe6a48b21294cae9c76
+        run: |
+          sudo install -d -m 0755 /dstack
+          sudo bash -c 'set -euo pipefail; cd /dstack; source "$1"' bash "$PWD/pre-launch.sh"
+          sudo cat /dstack/gestalt-node-seccomp-v1.json > "$RUNNER_TEMP/seccomp.json"
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/default.json" "$DEFAULT_URL"
+          sha256sum -c <<< "$DEFAULT_SHA256  $RUNNER_TEMP/default.json"
+          rules='[
+            {"names": ["unshare"], "action": "SCMP_ACT_ALLOW",
+             "args": [{"index": 0, "value": 268566528, "op": "SCMP_CMP_EQ"}]},
+            {"names": ["mount"], "action": "SCMP_ACT_ALLOW",
+             "args": [{"index": 3, "value": 278528, "op": "SCMP_CMP_EQ"}]},
+            {"names": ["mount"], "action": "SCMP_ACT_ALLOW",
+             "args": [{"index": 3, "value": 20480, "op": "SCMP_CMP_EQ"}]}
+          ]'
+          if ! jq -e --slurpfile base "$RUNNER_TEMP/default.json" --argjson rules "$rules" '
+              del(.syscalls) == ($base[0] | del(.syscalls))
+              and .syscalls[:-3] == $base[0].syscalls
+              and (.syscalls[-3:] | map(del(.comment))) == $rules' \
+              "$RUNNER_TEMP/seccomp.json" > /dev/null; then
+            echo "pre-launch.sh must write Docker 26.1.5's default seccomp profile with the three" \
+              "rules appended, and nothing else changed" >&2
+            exit 1
+          fi
+
       - name: Build and push
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -96,8 +128,9 @@ jobs:
           outputs: type=image,name=${{ steps.names.outputs.image }}:${{ github.sha }},push=true,rewrite-timestamp=true
 
       # The node runs the way its compose will run it: no writable root, no capability, no new
-      # privileges, and every writable place on tmpfs, as the mounts themselves say. The quote's
-      # report data must be the SHA-256 of the host key this session saw, then the nonce.
+      # privileges, the seccomp profile pre-launch.sh writes, and every writable place on tmpfs, as
+      # the mounts themselves say. The quote's report data must be the SHA-256 of the host key this
+      # session saw, then the nonce.
       - name: Run the pushed digest as the compose will
         env:
           IMAGE: ${{ steps.names.outputs.image }}@${{ steps.build.outputs.digest }}
@@ -106,13 +139,20 @@ jobs:
           trap 'docker logs node 2>&1 || true; docker rm -f node >/dev/null 2>&1 || true' EXIT
           ssh-keygen -q -t ed25519 -N '' -f "$RUNNER_TEMP/client"
           docker run -d --name node --read-only --user 10001:10001 --cap-drop ALL \
-            --security-opt no-new-privileges \
+            --security-opt no-new-privileges --security-opt seccomp="$RUNNER_TEMP/seccomp.json" \
             --tmpfs /run/ssh:uid=10001,gid=10001,mode=0700 \
             --tmpfs /home/builder:uid=10001,gid=10001,mode=0700 \
             --tmpfs /work:uid=10001,gid=10001,mode=0700 \
             --tmpfs /tmp \
             -e AUTHORIZED_KEY="$(cat "$RUNNER_TEMP/client.pub")" \
             -p 127.0.0.1:2222:2222 "$IMAGE"
+          # Docker holds the profile pre-launch.sh wrote, word for word, rather than its own default.
+          if ! docker inspect node | jq -e --slurpfile profile "$RUNNER_TEMP/seccomp.json" '
+              [.[0].HostConfig.SecurityOpt[] | select(startswith("seccomp="))
+                | ltrimstr("seccomp=") | fromjson] == $profile' > /dev/null; then
+            echo "the node does not run under the seccomp profile pre-launch.sh writes" >&2
+            exit 1
+          fi
           for _ in $(seq 1 30); do
             nc -z 127.0.0.1 2222 && break
             sleep 1
@@ -123,6 +163,10 @@ jobs:
             builder@127.0.0.1 sh -s -- "$nonce" > "$RUNNER_TEMP/session" <<'EOF'
           set -eu
           test "$(id -u)" = 10001
+          if ! grep -Eq '^Seccomp:[[:space:]]+2$' /proc/self/status; then
+            echo "no seccomp filter holds the session" >&2
+            exit 1
+          fi
           root=$(awk '$5 == "/" { print $6; exit }' /proc/self/mountinfo)
           case ",$root," in
             *,ro,*) ;;
