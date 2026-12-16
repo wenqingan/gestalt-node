@@ -1,6 +1,9 @@
-# syntax=docker/dockerfile:1
+# syntax=mirror.gcr.io/docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 # Copyright (C) 2026 gestalt contributors
 # SPDX-License-Identifier: AGPL-3.0-only
+
+# The syntax line names Dockerfile 1.29.0 by digest, pulled through mirror.gcr.io, Google's mirror
+# of Docker Hub, since Docker Hub refuses GitHub's runners at times.
 
 # The node starts from the base image's digest, which base.yml builds, attests, and prints. Pin it
 # here as ghcr.io/<owner>/gestalt-node-base@sha256:<digest> once gh attestation verify has passed
