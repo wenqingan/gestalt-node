@@ -125,7 +125,8 @@ jobs:
           context: .
           platforms: linux/amd64
           provenance: mode=max
-          sbom: true
+          # The SBOM scanner is 1.13.0, pinned by digest and pulled through mirror.gcr.io.
+          sbom: generator=mirror.gcr.io/docker/buildkit-syft-scanner:1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}

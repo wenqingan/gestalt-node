@@ -1,11 +1,14 @@
-# syntax=docker/dockerfile:1
+# syntax=mirror.gcr.io/docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 # Copyright (C) 2026 gestalt contributors
 # SPDX-License-Identifier: AGPL-3.0-only
 
 # The node's packages, from the Debian archive as one snapshot holds it. The node image is built
 # FROM this image's attested digest, so only a rebuild of this base needs the snapshot service.
-# Debian is pinned by digest, and the archive by one moment: moving either is an edit here.
-ARG DEBIAN=debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+# Debian is pinned by digest, and the archive by one moment: moving either is an edit here. Debian,
+# like the syntax line's Dockerfile 1.29.0, comes through mirror.gcr.io, Google's mirror of Docker
+# Hub, since Docker Hub refuses GitHub's runners at times; the digests keep it from serving
+# anything else.
+ARG DEBIAN=mirror.gcr.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 FROM ${DEBIAN}
 ARG SNAPSHOT=20261209T000000Z
 ENV DEBIAN_FRONTEND=noninteractive
