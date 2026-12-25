@@ -232,11 +232,13 @@ sh -c @COMPILE@ > $B/compile.txt 2>&1 ||
 LINK = r"""sh -c @LINK@ > $B/link.txt 2>&1 ||
   { say link 1 "$(tail -1 $B/link.txt | cut -c1-200)"; exit 0; }
 """
-SUITE = r"""mkdir -p $B/@KIND@/t $B/@KIND@/c
+# The program stands apart from its temporary files, since a sandbox test lets a command read all
+# that is beside it.
+SUITE = r"""mkdir -p $B/@KIND@/t $B/@KIND@/c $B/@KIND@.d && mv $B/@KIND@.bin $B/@KIND@.d/
 ( cd @TREE@ && TMPDIR=$B/@KIND@/t XDG_CONFIG_HOME=$B/@KIND@/c ONLY_TESTS='@PICKED@' \
-  ASAN_OPTIONS=detect_leaks=0:symbolize=0 timeout -k 5 @LIMIT@ $B/@KIND@.bin @WORDS@ \
+  ASAN_OPTIONS=detect_leaks=0:symbolize=0 timeout -k 5 @LIMIT@ $B/@KIND@.d/@KIND@.bin @WORDS@ \
 ) > $B/@KIND@.txt 2>&1; c=$?
-rm -rf $B/@KIND@ $B/@KIND@.bin
+rm -rf $B/@KIND@ $B/@KIND@.d
 say @KIND@ $c "$( { grep -m1 '^failed' $B/@KIND@.txt ||
   grep -m1 -E 'ERROR|terminating|runtime error|no test' $B/@KIND@.txt ||
   tail -1 $B/@KIND@.txt; } | cut -c1-190)"
