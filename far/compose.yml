@@ -1,0 +1,25 @@
+# Copyright (C) 2026 gestalt contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# A node that runs Gestalt's suites and deliberate breaks for far.py, on a tdx.4xlarge with 32 vCPUs
+# and 64 GB. It is the node of this repository with larger memory disks and nothing of a project's
+# on it, no API key among it: all it holds is gone once it stops. Pin the image to the digest a
+# build of image.yml printed, name the one ssh key that may log in, and give Phala pre-launch.sh as
+# the pre-launch script. Its measurements differ from the other node's, so it needs pins of its own:
+# measure.yml computes them, and gestalt pins check --host <name> shows the node's.
+services:
+  forge:
+    image: ghcr.io/wenqingan/gestalt-node@sha256:<digest>
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true", "seccomp=/dstack/gestalt-node-seccomp-v1.json"]
+    ports: ["22:2222"]
+    volumes: ["/var/run/dstack.sock:/var/run/dstack.sock"]
+    tmpfs:
+      - /run/ssh:size=1m,mode=0700,uid=10001,gid=10001
+      - /home/builder:size=6g,mode=0700,uid=10001,gid=10001,exec
+      - /work:size=32g,mode=0700,uid=10001,gid=10001,exec
+      - /tmp:size=4g,mode=1777,exec
+    environment:
+      AUTHORIZED_KEY: "<one ssh-ed25519 or sk-ssh-ed25519@openssh.com public key>"
