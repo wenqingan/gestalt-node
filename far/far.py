@@ -20,7 +20,8 @@ HOST is an entry of ~/.ssh/config with pins of its own, or "here", this machine,
 connection. COMMIT may be one that git stash create makes of changes not committed yet. LIST is a
 Python file whose LIST holds (name, path, old, new, {suite: [tests]}), and after them the seconds a
 test may take, for a break that makes one endless. A break replaces old, which the file holds once,
-with new; the tests named should notice it.
+with new; the tests named should notice it. FAR_PROJECT names another repository than Gestalt's, one
+that builds on Gestalt's libraries, whose commits then go there.
 
 A run on a node goes on without the connection, which Phala's gateway ends after five hours. The
 call that waits for the run then waits for the next connection as well, and picks up where it was.
@@ -45,6 +46,7 @@ import tarfile
 import time
 
 ENGINE = os.environ.get("GESTALT", os.path.expanduser("~/gestalt"))
+PROJECT = os.environ.get("FAR_PROJECT", ENGINE)
 STATE = os.path.expanduser(os.environ.get("FAR_STATE", "~/.cache/gestalt-far"))
 if not re.fullmatch(r"/[\w./+-]+", STATE):  # the scripts name it without quotes, and remove in it
     sys.exit("FAR_STATE must be a whole path without spaces")
@@ -59,8 +61,8 @@ WORDS = {"loop": ["tests/fixtures"], "digest": ["."], "sandbox": ["."],
 PICKS = {"task", "worktree", "vault"}
 
 
-def git(*args):
-    return subprocess.run(["git", "-C", ENGINE, *args], capture_output=True, check=True).stdout
+def git(*args, at=PROJECT):
+    return subprocess.run(["git", "-C", at, *args], capture_output=True, check=True).stdout
 
 
 def tell(said):
@@ -313,19 +315,24 @@ grep -E 'error|Error [0-9]' ../$T.log | head -40
 exit $c"""
 # The libraries build once for each version of the file that names them and pins their sources.
 LIBRARIES = r"""perl $R/hold @DEPS@ 1 sh -c 'D=@DEPS@; [ -e $D/done ] || { rm -rf $D; mkdir $D &&
-  cmake -DGESTALT_DEPS=$D -P cmake/deps.cmake > $D.log 2>&1 && rm -rf $D/work && touch $D/done ||
-  { tail -20 $D.log; exit 1; }; }' || exit 1"""
+  cmake -DGESTALT_DEPS=$D -P @WORK@/r/@RUN@/deps.cmake > $D.log 2>&1 && rm -rf $D/work &&
+  touch $D/done || { tail -20 $D.log; exit 1; }; }' || exit 1"""
 
 
 def build(node, commit, jobs):
-    pins = hashlib.sha256(git("show", commit + ":cmake/deps.cmake")).hexdigest()[:12]
-    deps, libraries = f"{node.work}/deps-{pins}", LIBRARIES
+    file = "cmake/deps.cmake"
+    if git("ls-tree", "--name-only", commit, file):
+        pins = git("show", f"{commit}:{file}")
+    else:  # another project builds on the libraries that Gestalt pins now
+        pins = git("show", f"HEAD:{file}", at=ENGINE)
+    deps, libraries = f"{node.work}/deps-{hashlib.sha256(pins).hexdigest()[:12]}", LIBRARIES
     compilers = "-DCMAKE_CXX_COMPILER=clang++ -DCMAKE_C_COMPILER=clang"  # half of GCC's time
     if node.here:
         deps, libraries, compilers = os.path.expanduser("~/.local/share/gestalt-deps"), "", ""
     script = filled(filled(BUILD, libraries=libraries), deps=deps, compilers=compilers, jobs=jobs)
     return node.follow(node.start("build", commit, "@TREE@", script,
-                                  [("files", picking(git("archive", commit)))]))
+                                  [("files", picking(git("archive", commit))),
+                                   ("deps.cmake", pins)]))
 
 
 def built(node, about, lines, code, took):

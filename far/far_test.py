@@ -257,6 +257,15 @@ def test_a_test_ended_from_outside(case):
     assert "KILLED from outside in loop" in call.communicate()[0] and call.returncode == 1
 
 
+def test_another_project(case):
+    other = ROOT + "/other"
+    sh(f"git clone -q {REPO} {other} && cd {other} && git rm -q cmake/deps.cmake && "
+       f"{AS_ME} commit -qm other")
+    for verb in ("build", "suites"):
+        code, said = case.far(verb, "HEAD", FAR_PROJECT=other)
+        assert code == 0 and sh("git rev-parse HEAD", other)[:7] in said, said
+
+
 def test_a_node_that_lies(case):
     case.built()
     case.made("breaks-0000000-0001", out="\x1b[31mred\n", pid="1", about=json.dumps(
