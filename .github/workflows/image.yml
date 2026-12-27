@@ -10,11 +10,14 @@ on:
   push:
     branches: [main]
     # A change to the base alone builds nothing here until its new digest is pinned in Dockerfile,
-    # and measure.yml computes measurements without touching the image.
+    # measure.yml computes measurements without touching the image, and the image does not hold what
+    # checks the seccomp profile.
     paths-ignore:
       - base/**
       - .github/workflows/base.yml
       - .github/workflows/measure.yml
+      - .github/workflows/profile.yml
+      - view.c
       - far/**
   workflow_dispatch:
 
@@ -25,7 +28,14 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  profile:
+    uses: ./.github/workflows/profile.yml
+    permissions:
+      contents: read
+      packages: read
+
   image:
+    needs: profile
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -86,36 +96,12 @@ jobs:
             --source-ref refs/heads/main
 
       # On the CVM, dstack sources pre-launch.sh before docker compose up, and the compose runs the
-      # node under the profile it writes. Here it is sourced the same way, and what it writes must
-      # be Docker 26.1.5's default profile, the one dstack 0.6.7's Docker loads, with the three
-      # rules a command's own /tmp needs appended and nothing else changed.
+      # node under the profile it writes. Here it is sourced the same way.
       - name: Write the seccomp profile as the CVM will
-        env:
-          DEFAULT_URL: https://raw.githubusercontent.com/moby/moby/v26.1.5/profiles/seccomp/default.json
-          DEFAULT_SHA256: 9c1025c88ccaa517b648da571961838744ea2137f176bfe6a48b21294cae9c76
         run: |
           sudo install -d -m 0755 /dstack
           sudo bash -c 'set -euo pipefail; cd /dstack; source "$1"' bash "$PWD/pre-launch.sh"
-          sudo cat /dstack/gestalt-node-seccomp-v1.json > "$RUNNER_TEMP/seccomp.json"
-          curl -fsSL --retry 5 -o "$RUNNER_TEMP/default.json" "$DEFAULT_URL"
-          sha256sum -c <<< "$DEFAULT_SHA256  $RUNNER_TEMP/default.json"
-          rules='[
-            {"names": ["unshare"], "action": "SCMP_ACT_ALLOW",
-             "args": [{"index": 0, "value": 268566528, "op": "SCMP_CMP_EQ"}]},
-            {"names": ["mount"], "action": "SCMP_ACT_ALLOW",
-             "args": [{"index": 3, "value": 278528, "op": "SCMP_CMP_EQ"}]},
-            {"names": ["mount"], "action": "SCMP_ACT_ALLOW",
-             "args": [{"index": 3, "value": 20480, "op": "SCMP_CMP_EQ"}]}
-          ]'
-          if ! jq -e --slurpfile base "$RUNNER_TEMP/default.json" --argjson rules "$rules" '
-              del(.syscalls) == ($base[0] | del(.syscalls))
-              and .syscalls[:-3] == $base[0].syscalls
-              and (.syscalls[-3:] | map(del(.comment))) == $rules' \
-              "$RUNNER_TEMP/seccomp.json" > /dev/null; then
-            echo "pre-launch.sh must write Docker 26.1.5's default seccomp profile with the three" \
-              "rules appended, and nothing else changed" >&2
-            exit 1
-          fi
+          sudo cat /dstack/gestalt-node-seccomp-*.json > "$RUNNER_TEMP/seccomp.json"
 
       - name: Build and push
         id: build
@@ -135,9 +121,9 @@ jobs:
           outputs: type=image,name=${{ steps.names.outputs.image }}:${{ github.sha }},push=true,rewrite-timestamp=true
 
       # The node runs the way its compose will run it: no writable root, no capability, no new
-      # privileges, the seccomp profile pre-launch.sh writes, and every writable place on tmpfs, as
-      # the mounts themselves say. The quote's report data must be the SHA-256 of the host key this
-      # session saw, then the nonce.
+      # privileges, the seccomp profile pre-launch.sh writes, no part of /proc hidden, and every
+      # writable place on tmpfs, as the mounts themselves say. The quote's report data must be the
+      # SHA-256 of the host key this session saw, then the nonce.
       - name: Run the pushed digest as the compose will
         env:
           IMAGE: ${{ steps.names.outputs.image }}@${{ steps.build.outputs.digest }}
@@ -147,6 +133,7 @@ jobs:
           ssh-keygen -q -t ed25519 -N '' -f "$RUNNER_TEMP/client"
           docker run -d --name node --read-only --user 10001:10001 --cap-drop ALL \
             --security-opt no-new-privileges --security-opt seccomp="$RUNNER_TEMP/seccomp.json" \
+            --security-opt systempaths=unconfined \
             --tmpfs /run/ssh:uid=10001,gid=10001,mode=0700 \
             --tmpfs /home/builder:uid=10001,gid=10001,mode=0700 \
             --tmpfs /work:uid=10001,gid=10001,mode=0700 \
@@ -182,6 +169,10 @@ jobs:
               exit 1
               ;;
           esac
+          if awk '$5 ~ "^/proc/" { found = 1 } END { exit !found }' /proc/self/mountinfo; then
+            echo "something lies over a part of /proc, so Gestalt gives no command its own" >&2
+            exit 1
+          fi
           for dir in /run/ssh /home/builder /work /tmp; do
             type=$(awk -v dir="$dir" '$5 == dir {
               for (i = 7; i <= NF; i++) if ($i == "-") { print $(i + 1); exit }
