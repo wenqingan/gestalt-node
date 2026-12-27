@@ -1,0 +1,99 @@
+# Copyright (C) 2026 gestalt contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Checks the seccomp profile that pre-launch.sh writes. It must be Docker's own but for the changes
+# named below, and a process under it, run as the compose runs the node, must be able to make what
+# Gestalt's sandbox gives a command, and open none of the sockets the profile closes. This runs on
+# each pull request that touches the profile, and image.yml builds nothing before it has passed.
+name: profile
+
+on:
+  pull_request:
+    paths:
+      - pre-launch.sh
+      - view.c
+      - far/compose.yml
+      - Dockerfile
+      - .github/workflows/profile.yml
+  workflow_call:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  profile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+    # Named outright, bash runs each step with -eo pipefail, so no stage of a pipeline fails unseen.
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # On the CVM, dstack sources pre-launch.sh before docker compose up, and the compose runs the
+      # node under the profile it writes. Here it is sourced the same way. What it writes must be
+      # Docker 26.1.5's default profile, the one dstack 0.6.7's Docker loads, but for 32-bit calls
+      # on x86-64 and all it allows of sockets, and then these calls, each argument named here by
+      # its place and held to one value. view.c shows that the values are right.
+      - name: Write the profile as the CVM will, and compare it with Docker's
+        env:
+          DEFAULT_URL: https://raw.githubusercontent.com/moby/moby/v26.1.5/profiles/seccomp/default.json
+          DEFAULT_SHA256: 9c1025c88ccaa517b648da571961838744ea2137f176bfe6a48b21294cae9c76
+        run: |
+          sudo install -d -m 0755 /dstack
+          sudo bash -c 'set -euo pipefail; cd /dstack; source "$1"' bash "$PWD/pre-launch.sh"
+          profile=$(ls /dstack/gestalt-node-seccomp-*.json)
+          if ! grep -qF "\"seccomp=$profile\"" far/compose.yml ||
+            ! grep -qF '"systempaths=unconfined"' far/compose.yml; then
+            echo "far/compose.yml must name $profile and systempaths=unconfined" >&2
+            exit 1
+          fi
+          sudo cat "$profile" > "$RUNNER_TEMP/seccomp.json"
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/default.json" "$DEFAULT_URL"
+          sha256sum -c <<< "$DEFAULT_SHA256  $RUNNER_TEMP/default.json"
+          if ! jq -e --slurpfile base "$RUNNER_TEMP/default.json" '
+              ($base[0] | .syscalls -= [.syscalls[] | select(.names == ["socket"])]
+                | .syscalls[0].names -= ["socketpair"]
+                | (.archMap[] | select(.architecture == "SCMP_ARCH_X86_64"))
+                    .subArchitectures = []) as $docker
+              | del(.syscalls) == ($docker | del(.syscalls))
+              and .syscalls[:-19] == $docker.syscalls
+              and (.syscalls[-19:]
+                | all(.[]; .action == "SCMP_ACT_ALLOW" and (.names | length) == 1
+                    and all(.args[]?; .op == "SCMP_CMP_EQ")
+                    and keys - ["args", "comment"] == ["action", "names"])
+                and map(.names + [.args[]?.index | tostring] | join(" ")) == [
+                  "unshare 0", "mount 3", "mount 3", "unshare 0", "mount 3", "open_tree 2",
+                  "mount_setattr 2 4", "mount_setattr 2 4", "move_mount 4", "chroot", "clone 0",
+                  "fsopen 1", "fsconfig 1", "fsconfig 1", "fsmount 2",
+                  "socket 0", "socket 0", "socket 0", "socketpair 0"])' \
+              "$RUNNER_TEMP/seccomp.json" > /dev/null; then
+            echo "pre-launch.sh must write Docker 26.1.5's default seccomp profile with the" \
+              "changes that profile.yml names, and no other" >&2
+            exit 1
+          fi
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Ubuntu's AppArmor takes the capabilities out of a user namespace, and Docker's profile for
+      # it refuses every mount. The CVM's kernel has no AppArmor, so both stand aside here.
+      - name: Make under it what Gestalt gives a command
+        run: |
+          sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
+          base=$(sed -n 's/^ARG BASE=//p' Dockerfile)
+          docker run --rm --read-only --user 10001:10001 --cap-drop ALL \
+            --security-opt no-new-privileges --security-opt seccomp="$RUNNER_TEMP/seccomp.json" \
+            --security-opt systempaths=unconfined --security-opt apparmor=unconfined \
+            --tmpfs /tmp --tmpfs /work:uid=10001,gid=10001,mode=0700,exec \
+            -v "$PWD/view.c:/view.c:ro" "$base" \
+            sh -c 'cc -O2 -Wall -Wextra -Werror -o /work/view /view.c && /work/view'

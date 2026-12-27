@@ -13,7 +13,8 @@ services:
     user: "10001:10001"
     read_only: true
     cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true", "seccomp=/dstack/gestalt-node-seccomp-v1.json"]
+    security_opt: ["no-new-privileges:true", "seccomp=/dstack/gestalt-node-seccomp-v2.json",
+                   "systempaths=unconfined"]
     ports: ["22:2222"]
     volumes: ["/var/run/dstack.sock:/var/run/dstack.sock"]
     tmpfs:
